@@ -251,6 +251,50 @@ class PsegElectricityConsumptionSensor(PsegBaseSensor):
         return attrs
 
 
+def _iso_date(value: Any) -> str | None:
+    """Format a date/datetime as YYYY-MM-DD, passing strings through."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _period_days(start: Any, end: Any) -> int | None:
+    """Return inclusive day count between period_start and period_end."""
+    if start is None or end is None:
+        return None
+    start_d = start.date() if isinstance(start, datetime) else start
+    end_d = end.date() if isinstance(end, datetime) else end
+    if hasattr(end_d, "__sub__") and hasattr(start_d, "year") and hasattr(end_d, "year"):
+        days = (end_d - start_d).days + 1
+        return days if days > 0 else None
+    return None
+
+
+def _resolve_gas_cost(
+    record: dict[str, Any], gas_rate: float | None
+) -> tuple[float | None, bool]:
+    """Return (cost_usd, is_exact_portal_cost) for a gas billing record."""
+    if gas_rate is not None:
+        ccf = record.get("ccf")
+        if ccf is None:
+            return None, False
+        try:
+            return round(float(ccf) * gas_rate, 2), False
+        except (TypeError, ValueError):
+            return None, False
+    portal_cost = record.get("cost")
+    if portal_cost is None:
+        return None, False
+    try:
+        return round(float(portal_cost), 2), bool(record.get("is_exact_cost"))
+    except (TypeError, ValueError):
+        return None, False
+
+
 class PsegGasConsumptionSensor(PsegBaseSensor):
     """Sensor for the latest natural gas billing-period usage in CCF."""
 
@@ -269,20 +313,52 @@ class PsegGasConsumptionSensor(PsegBaseSensor):
         records = self._data.get("gas", []) if self._data else []
         if records:
             return records[-1].get("ccf")
+        if self._restored_state:
+            try:
+                return float(self._restored_state.state)
+            except (ValueError, TypeError):
+                pass
         return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Return the latest billing-period boundaries and meter name."""
+        """Return the latest billing-period metadata and monthly history for the card."""
         records = self._data.get("gas", []) if self._data else []
         if not records:
+            if self._restored_state and self._restored_state.attributes:
+                return {
+                    k: v for k, v in self._restored_state.attributes.items()
+                    if k not in ("state_class", "device_class", "unit_of_measurement", "icon", "friendly_name")
+                }
             return {}
         latest = records[-1]
-        return {
+        gas_rate = getattr(self.coordinator, "gas_rate", None)
+        history = []
+        for record in records[-12:]:
+            end_iso = _iso_date(record.get("end"))
+            start_iso = _iso_date(record.get("start"))
+            cost_val, is_exact = _resolve_gas_cost(record, gas_rate)
+            history.append({
+                "date": end_iso or start_iso,
+                "start": start_iso,
+                "end": end_iso,
+                "ccf": record.get("ccf"),
+                "cost": cost_val,
+                "is_exact_cost": is_exact,
+            })
+        attrs: dict[str, Any] = {
             "period_start": latest.get("start"),
             "period_end": latest.get("end"),
+            "latest_date": _iso_date(latest.get("end")) or _iso_date(latest.get("start")),
+            "period_days": _period_days(latest.get("start"), latest.get("end")),
+            "billing_interval": "monthly",
             ATTR_METER: latest.get("meter"),
+            "history": history,
         }
+        latest_cost, _ = _resolve_gas_cost(latest, gas_rate)
+        if latest_cost is not None:
+            attrs[ATTR_LATEST_COST] = latest_cost
+        return attrs
 
 
 class PsegGasCostSensor(PsegBaseSensor):
@@ -301,34 +377,29 @@ class PsegGasCostSensor(PsegBaseSensor):
     def native_value(self) -> float | None:
         """Return the latest billing-period gas cost in USD."""
         records = self._data.get("gas", []) if self._data else []
-        if not records:
-            return None
-        latest = records[-1]
-        rate = self.coordinator.gas_rate
-        if rate is not None:
-            ccf = latest.get("ccf")
-            if ccf is None:
-                return None
+        if records:
+            cost_val, _ = _resolve_gas_cost(records[-1], getattr(self.coordinator, "gas_rate", None))
+            return cost_val
+        if self._restored_state:
             try:
-                return round(float(ccf) * rate, 2)
-            except (TypeError, ValueError):
-                return None
-        portal_cost = latest.get("cost")
-        if portal_cost is None:
-            return None
-        try:
-            return round(float(portal_cost), 2)
-        except (TypeError, ValueError):
-            return None
+                return float(self._restored_state.state)
+            except (ValueError, TypeError):
+                pass
+        return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return the latest billing-period boundaries, meter, and cost source metadata."""
         records = self._data.get("gas", []) if self._data else []
         if not records:
+            if self._restored_state and self._restored_state.attributes:
+                return {
+                    k: v for k, v in self._restored_state.attributes.items()
+                    if k not in ("state_class", "device_class", "unit_of_measurement", "icon", "friendly_name")
+                }
             return {}
         latest = records[-1]
-        rate = self.coordinator.gas_rate
+        rate = getattr(self.coordinator, "gas_rate", None)
         if rate is not None:
             is_exact = False
             rate_applied: float | None = rate
@@ -349,6 +420,8 @@ class PsegGasCostSensor(PsegBaseSensor):
         return {
             "period_start": latest.get("start"),
             "period_end": latest.get("end"),
+            "period_days": _period_days(latest.get("start"), latest.get("end")),
+            "billing_interval": "monthly",
             ATTR_METER: latest.get("meter"),
             ATTR_RATE_APPLIED: rate_applied,
             ATTR_RATE_SOURCE: rate_source,

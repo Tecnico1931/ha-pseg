@@ -185,6 +185,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             and any(isinstance(r, dict) and r.get("cost") is not None for r in records)
         )
 
+    async def async_force_refresh(self) -> None:
+        """Trigger an immediate refresh of both electric and gas data."""
+        self._last_gas_attempt = None
+        await self.async_request_refresh()
+
     def _dismiss_auth_issues(self) -> None:
         """Dismiss persistent notification and repairs issue once authenticated."""
         if not self.config_entry:
