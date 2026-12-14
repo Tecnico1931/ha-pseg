@@ -1042,3 +1042,84 @@ def test_gas_consumption_sensor_history_includes_resolved_costs_and_caps_at_12()
         "is_exact_cost": True,
     }
     assert attrs["latest_cost"] == 235.5
+
+
+def test_gas_monthly_base_charge_prorates_by_period_days():
+    from custom_components.pseg.const import CONF_GAS_MONTHLY_CHARGE
+
+    records = [
+        {"start": date(2026, 7, 31), "end": date(2026, 8, 28), "ccf": 9.399},     # 29 days
+        {"start": date(2026, 1, 31), "end": date(2026, 3, 30), "ccf": 297.659},   # 59 days (2-month cycle)
+    ]
+    entry = MagicMock()
+    entry.options = {CONF_GAS_RATE: 1.056, CONF_GAS_MONTHLY_CHARGE: 8.05}
+    coordinator = PsegDataUpdateCoordinator(MagicMock(), MagicMock(), {}, config_entry=entry)
+    assert coordinator.gas_rate == 1.056
+    assert coordinator.gas_monthly_charge == 8.05
+
+    recorder = MagicMock()
+
+    async def execute(func, *args):
+        return func(*args)
+
+    recorder.async_add_executor_job = execute
+    imported = {}
+    dt_util = MagicMock()
+    dt_util.UTC = UTC
+    dt_util.as_utc.side_effect = lambda value: value.astimezone(UTC)
+
+    with patch.object(coordinator_module, "dt_util", dt_util), patch.object(
+        coordinator_module, "get_instance", return_value=recorder
+    ), patch.object(
+        coordinator_module, "get_last_statistics", return_value={}
+    ), patch.object(
+        coordinator_module, "StatisticData", side_effect=lambda **kwargs: kwargs
+    ), patch.object(
+        coordinator_module,
+        "async_add_external_statistics",
+        side_effect=lambda hass, meta, stats: imported.update({meta["statistic_id"]: list(stats)}),
+    ):
+        asyncio.run(coordinator.async_record_gas_statistics(records))
+
+    # Sorted by period end: Mar 30 (59d) first, then Aug 28 (29d)
+    cost_rows = imported["pseg:gas_cost"]
+    expected_mar = round(297.659 * 1.056 + 8.05 * (59 / 30.0), 4)
+    expected_aug = round(9.399 * 1.056 + 8.05 * (29 / 30.0), 4)
+    assert [row["state"] for row in cost_rows] == [expected_mar, expected_aug]
+    assert cost_rows[-1]["sum"] == round(expected_mar + expected_aug, 4)
+
+
+def test_backfill_history_also_backfills_gas_when_gas_service_discovered():
+    async def run():
+        coordinator = make_coordinator([
+            {"type_id": 1, "label": "Electric"},
+            {"type_id": 4, "label": "Natural Gas"},
+        ])
+        coordinator.discovered_services = [
+            {"type_id": 1, "label": "Electric"},
+            {"type_id": 4, "label": "Natural Gas"},
+        ]
+        coordinator.client.fetch_history_range.return_value = [
+            {"date": "2026-12-01", "kwh": 20.0, "cost": 5.0},
+        ]
+        gas_records = [
+            {"start": date(2025, 5, 31), "end": date(2025, 6, 27), "ccf": 12.6, "meter": "fake"},
+            {"start": date(2026, 10, 29), "end": date(2026, 11, 30), "ccf": 89.73, "meter": "fake"},
+        ]
+        coordinator.client.fetch_gas_data.return_value = gas_records
+        coordinator.async_record_statistics = AsyncMock(return_value=1)
+        coordinator.async_record_gas_statistics = AsyncMock()
+        coordinator.async_set_updated_data = MagicMock()
+        coordinator._last_valid_data = {}
+
+        inserted = await coordinator.async_backfill_history("2024-12-14", "2026-12-14")
+
+        assert inserted == 1
+        coordinator.client.fetch_gas_data.assert_called_once()
+        months_arg = coordinator.client.fetch_gas_data.call_args.args[0]
+        assert months_arg >= 24
+        coordinator.async_record_gas_statistics.assert_awaited_once_with(gas_records)
+        assert coordinator._gas_data == gas_records
+        assert coordinator._last_valid_data["gas"] == gas_records
+
+    asyncio.run(run())

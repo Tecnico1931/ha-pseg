@@ -40,6 +40,7 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import PsegDataUpdateCoordinator
+from .gas import billing_period_days, calculate_gas_cost
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -262,39 +263,6 @@ def _iso_date(value: Any) -> str | None:
     return str(value)
 
 
-def _period_days(start: Any, end: Any) -> int | None:
-    """Return inclusive day count between period_start and period_end."""
-    if start is None or end is None:
-        return None
-    start_d = start.date() if isinstance(start, datetime) else start
-    end_d = end.date() if isinstance(end, datetime) else end
-    if hasattr(end_d, "__sub__") and hasattr(start_d, "year") and hasattr(end_d, "year"):
-        days = (end_d - start_d).days + 1
-        return days if days > 0 else None
-    return None
-
-
-def _resolve_gas_cost(
-    record: dict[str, Any], gas_rate: float | None
-) -> tuple[float | None, bool]:
-    """Return (cost_usd, is_exact_portal_cost) for a gas billing record."""
-    if gas_rate is not None:
-        ccf = record.get("ccf")
-        if ccf is None:
-            return None, False
-        try:
-            return round(float(ccf) * gas_rate, 2), False
-        except (TypeError, ValueError):
-            return None, False
-    portal_cost = record.get("cost")
-    if portal_cost is None:
-        return None, False
-    try:
-        return round(float(portal_cost), 2), bool(record.get("is_exact_cost"))
-    except (TypeError, ValueError):
-        return None, False
-
-
 class PsegGasConsumptionSensor(PsegBaseSensor):
     """Sensor for the latest natural gas billing-period usage in CCF."""
 
@@ -333,11 +301,14 @@ class PsegGasConsumptionSensor(PsegBaseSensor):
             return {}
         latest = records[-1]
         gas_rate = getattr(self.coordinator, "gas_rate", None)
+        gas_monthly = getattr(self.coordinator, "gas_monthly_charge", None)
         history = []
         for record in records[-12:]:
             end_iso = _iso_date(record.get("end"))
             start_iso = _iso_date(record.get("start"))
-            cost_val, is_exact = _resolve_gas_cost(record, gas_rate)
+            cost_val, is_exact = calculate_gas_cost(
+                record, gas_rate, gas_monthly, decimals=2
+            )
             history.append({
                 "date": end_iso or start_iso,
                 "start": start_iso,
@@ -350,12 +321,12 @@ class PsegGasConsumptionSensor(PsegBaseSensor):
             "period_start": latest.get("start"),
             "period_end": latest.get("end"),
             "latest_date": _iso_date(latest.get("end")) or _iso_date(latest.get("start")),
-            "period_days": _period_days(latest.get("start"), latest.get("end")),
+            "period_days": billing_period_days(latest.get("start"), latest.get("end")),
             "billing_interval": "monthly",
             ATTR_METER: latest.get("meter"),
             "history": history,
         }
-        latest_cost, _ = _resolve_gas_cost(latest, gas_rate)
+        latest_cost, _ = calculate_gas_cost(latest, gas_rate, gas_monthly, decimals=2)
         if latest_cost is not None:
             attrs[ATTR_LATEST_COST] = latest_cost
         return attrs
@@ -378,7 +349,12 @@ class PsegGasCostSensor(PsegBaseSensor):
         """Return the latest billing-period gas cost in USD."""
         records = self._data.get("gas", []) if self._data else []
         if records:
-            cost_val, _ = _resolve_gas_cost(records[-1], getattr(self.coordinator, "gas_rate", None))
+            cost_val, _ = calculate_gas_cost(
+                records[-1],
+                getattr(self.coordinator, "gas_rate", None),
+                getattr(self.coordinator, "gas_monthly_charge", None),
+                decimals=2,
+            )
             return cost_val
         if self._restored_state:
             try:
@@ -400,6 +376,7 @@ class PsegGasCostSensor(PsegBaseSensor):
             return {}
         latest = records[-1]
         rate = getattr(self.coordinator, "gas_rate", None)
+        monthly_charge = getattr(self.coordinator, "gas_monthly_charge", None)
         if rate is not None:
             is_exact = False
             rate_applied: float | None = rate
@@ -417,10 +394,10 @@ class PsegGasCostSensor(PsegBaseSensor):
                 except (TypeError, ValueError):
                     rate_applied = None
             rate_source = "portal" if is_exact else "none"
-        return {
+        attrs: dict[str, Any] = {
             "period_start": latest.get("start"),
             "period_end": latest.get("end"),
-            "period_days": _period_days(latest.get("start"), latest.get("end")),
+            "period_days": billing_period_days(latest.get("start"), latest.get("end")),
             "billing_interval": "monthly",
             ATTR_METER: latest.get("meter"),
             ATTR_RATE_APPLIED: rate_applied,
@@ -428,6 +405,14 @@ class PsegGasCostSensor(PsegBaseSensor):
             ATTR_IS_EXACT_PORTAL_COST: is_exact,
             "estimated": not is_exact,
         }
+        if (
+            rate is not None
+            and isinstance(monthly_charge, (int, float))
+            and not isinstance(monthly_charge, bool)
+            and monthly_charge > 0
+        ):
+            attrs["monthly_base_charge"] = monthly_charge
+        return attrs
 
 
 class PsegElectricityCostSensor(PsegBaseSensor):

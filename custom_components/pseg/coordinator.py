@@ -35,6 +35,7 @@ from .const import (
     CONF_AUTH_TYPE,
     CONF_COOKIE,
     CONF_ELECTRIC_RATE,
+    CONF_GAS_MONTHLY_CHARGE,
     CONF_GAS_RATE,
     CONF_KEEP_ALIVE,
     CONF_PASSWORD,
@@ -47,6 +48,7 @@ from .const import (
     KEEPALIVE_MIN_SECONDS,
     SERVICE_TYPE_GAS,
 )
+from .gas import calculate_gas_cost
 from .pseg_client import PORTAL_TIMEZONE, PsegAuthError, PsegClient, PsegConnectionError
 from .util import get_valid_auth_server_url, is_valid_auth_server_url, sanitize_url_for_logging
 
@@ -155,6 +157,21 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             except (ValueError, TypeError):
                 self.gas_rate = None
 
+        raw_gas_monthly = None
+        if config_entry and config_entry.options.get(CONF_GAS_MONTHLY_CHARGE) is not None:
+            raw_gas_monthly = config_entry.options.get(CONF_GAS_MONTHLY_CHARGE)
+        elif entry_data.get(CONF_GAS_MONTHLY_CHARGE) is not None:
+            raw_gas_monthly = entry_data.get(CONF_GAS_MONTHLY_CHARGE)
+
+        self.gas_monthly_charge: float | None = None
+        if raw_gas_monthly is not None and not isinstance(raw_gas_monthly, bool):
+            try:
+                parsed_gas_monthly = float(raw_gas_monthly)
+                if math.isfinite(parsed_gas_monthly) and parsed_gas_monthly > 0:
+                    self.gas_monthly_charge = parsed_gas_monthly
+            except (ValueError, TypeError):
+                self.gas_monthly_charge = None
+
         super().__init__(
             hass,
             _LOGGER,
@@ -170,7 +187,10 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
     @property
     def has_gas_service(self) -> bool:
         """Return whether service discovery found gas."""
-        return any(service.get("type_id") == SERVICE_TYPE_GAS for service in self.discovered_services)
+        return any(
+            service.get("type_id") == SERVICE_TYPE_GAS
+            for service in getattr(self, "discovered_services", ())
+        )
 
     @property
     def has_gas_cost(self) -> bool:
@@ -898,19 +918,16 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 ccf = float(record["ccf"])
             except (KeyError, TypeError, ValueError):
                 continue
-            portal_cost: float | None = None
-            raw_cost = record.get("cost")
-            if raw_cost is not None and not isinstance(raw_cost, bool):
-                try:
-                    parsed_cost = float(raw_cost)
-                    if math.isfinite(parsed_cost):
-                        portal_cost = round(parsed_cost, 4)
-                except (TypeError, ValueError):
-                    portal_cost = None
+            resolved_cost, _ = calculate_gas_cost(
+                record,
+                self.gas_rate,
+                self.gas_monthly_charge,
+                decimals=4,
+            )
             start_utc = datetime.combine(
                 local_date, time.min, tzinfo=PORTAL_TIMEZONE
             ).astimezone(dt_util.UTC)
-            normalized.append({"start": start_utc, "ccf": ccf, "cost": portal_cost})
+            normalized.append({"start": start_utc, "ccf": ccf, "cost": resolved_cost})
 
         if not normalized:
             return
@@ -933,12 +950,11 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             [(item["start"], item["ccf"]) for item in normalized],
         )
 
-        cost_points: list[tuple[datetime, float]] = []
-        for item in normalized:
-            if self.gas_rate is not None:
-                cost_points.append((item["start"], round(item["ccf"] * self.gas_rate, 4)))
-            elif item["cost"] is not None:
-                cost_points.append((item["start"], item["cost"]))
+        cost_points: list[tuple[datetime, float]] = [
+            (item["start"], item["cost"])
+            for item in normalized
+            if item["cost"] is not None
+        ]
 
         if cost_points:
             cost_id = f"{DOMAIN}:gas_cost"
@@ -1282,7 +1298,7 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             start_dt = now - timedelta(days=730)
             start_date_str = start_dt.strftime("%Y-%m-%d")
         elif hasattr(start_date, "strftime"):
-            start_date_str = start_dt.strftime("%Y-%m-%d")
+            start_date_str = start_date.strftime("%Y-%m-%d")
         else:
             start_date_str = str(start_date).strip()
 
@@ -1365,6 +1381,32 @@ class PsegDataUpdateCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         ]
         if return_records:
             await self.async_record_return_statistics(return_records, is_backfill=True)
+
+        # Also backfill Natural Gas billing periods across the requested window
+        if self.has_gas_service:
+            try:
+                parsed_start = datetime.strptime(start_date_str, "%Y-%m-%d").date()
+                span_days = max(0, (now.date() - parsed_start).days)
+                months_back = max(13, min(36, (span_days // 30) + 2))
+            except ValueError:
+                months_back = 25
+            try:
+                gas_records = await self.hass.async_add_executor_job(
+                    self.client.fetch_gas_data, months_back
+                )
+                if gas_records:
+                    self._gas_data = gas_records
+                    self._last_gas_attempt = dt_util.utcnow()
+                    await self.async_record_gas_statistics(gas_records)
+                    if self._last_valid_data is not None:
+                        self._last_valid_data["gas"] = gas_records
+                    _LOGGER.info(
+                        "Completed PSE&G gas backfill: %d billing periods imported (months_back=%d)",
+                        len(gas_records),
+                        months_back,
+                    )
+            except Exception as gas_err:  # noqa: BLE001
+                _LOGGER.warning("Could not backfill PSE&G gas history: %s", gas_err)
 
         # Update coordinator state if backfill includes latest readings
         latest_record = records[-1]
