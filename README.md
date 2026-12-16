@@ -149,7 +149,7 @@ The Energy Dashboard will automatically display your electric usage (and solar g
 
 For New Jersey accounts where Natural Gas is discovered, the integration exposes monthly billing reads in CCF. Each reading covers about 30 days and typically lags by about one month. Add `pseg:gas_consumption` as a gas source in the Energy Dashboard.
 
-For gas cost tracking (`pseg:gas_cost` and `sensor.pseg_gas_cost`), primary PSE&G accounts that expose **Dollar ($)** (`UsageType=3`) in the MyMeter Natural Gas chart automatically publish billing-period dollar amounts from the portal (note: MyMeter's billing-view dollar figures exclude tax). Invited secondary MyMeter accounts without billing access only receive CCF from the portal; open **Settings** > **Devices & Services** > **PSE&G Energy** > **Configure** and set **Custom Gas Rate ($/CCF)** to publish estimated `pseg:gas_cost` statistics (or to override portal figures). Select `pseg:gas_cost` under **Track costs** > **Use an entity tracking the total costs** in the Energy Dashboard.
+For gas cost tracking (`pseg:gas_cost` and `sensor.pseg_gas_cost`), primary PSE&G accounts that expose **Dollar ($)** (`UsageType=3`) in the MyMeter Natural Gas chart automatically publish billing-period dollar amounts from the portal (note: MyMeter's billing-view dollar figures exclude tax, so `pseg:gas_cost` will be slightly lower than the final bill). Invited secondary MyMeter accounts without billing access only receive CCF from the portal; open **Settings** > **Devices & Services** > **PSE&G Energy** > **Configure** and set **Custom Gas Rate ($/CCF)** (and optionally **Gas Monthly Base Charge ($/month)**, prorated by billing-period days) as a fallback to publish estimated `pseg:gas_cost` statistics. Portal dollar amounts take precedence whenever MyMeter provides them. Changing the custom gas rate later only recalculates the billing periods fetched on the next update (about 13 months); older backfilled periods keep their previous cost unless you re-run `pseg.backfill_history`. Select `pseg:gas_cost` under **Track costs** > **Use an entity tracking the total costs** in the Energy Dashboard.
 
 Each period appears on its end date, so each month shows the period that ends in it, as on MyMeter. If you used the earlier gas test version, delete `pseg:gas_consumption` once in **Developer Tools** > **Statistics** and reload the integration after updating and restarting Home Assistant.
 
@@ -159,7 +159,7 @@ To backfill historical usage data from the PSE&G portal into Home Assistant Long
 
 1. In Home Assistant, navigate to **Developer Tools** > **Actions** (or **Services**).
 2. Select the `pseg.backfill_history` action.
-3. (Optional) Provide a `start_date` and `end_date` (format: `YYYY-MM-DD`). If omitted, it defaults to backfilling the last 2 years of daily data up to today.
+3. (Optional) Provide a `start_date` and `end_date` (format: `YYYY-MM-DD`). If omitted, it defaults to backfilling the last 2 years of daily electricity data (and up to 36 months of monthly Natural Gas billing periods when gas is discovered) up to today.
 4. Click **Perform action**.
 
 Example action YAML:
@@ -178,6 +178,13 @@ The integration registers `pseg-energy-card` automatically. Add it to any dashbo
 ```yaml
 type: custom:pseg-energy-card
 entity: sensor.pseg_electricity_consumption
+```
+
+For a separate Natural Gas card (automatically switches to `Monthly • MM/DD` billing periods in CCF and supports the `$` toggle when gas cost is available):
+
+```yaml
+type: custom:pseg-energy-card
+entity: sensor.pseg_gas_consumption
 ```
 
 ### Options
@@ -202,7 +209,7 @@ entity: sensor.pseg_electricity_consumption
 - `sensor.pseg_latest_reading_date`: Date of the most recent recorded reading
 - `sensor.pseg_outdoor_temperature`: Recorded low, average, and high temperatures
 - `sensor.pseg_next_update`: Timestamp of the next scheduled polling attempt
-- `button.pseg_refresh_data`: Button to trigger an immediate portal sync
+- `button.pseg_refresh_data`: Button to trigger an immediate portal sync (including bypassing the 24-hour gas polling throttle)
 
 ## Reporting a Problem
 
